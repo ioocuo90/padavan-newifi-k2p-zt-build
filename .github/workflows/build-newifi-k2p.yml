@@ -1,0 +1,179 @@
+name: Build Padavan NEWIFI-MINI + K2P with ZeroTier 1.8.4
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: '机型：all / NEWIFI-MINI / K2P'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - NEWIFI-MINI
+          - K2P
+  push:
+    paths:
+      - '.github/workflows/build-newifi-k2p.yml'
+      - 'files/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: padavan-newifi-k2p-zt
+  cancel-in-progress: false
+
+env:
+  SRC_DIR: /opt/rt-n56u
+  OUT_DIR: ${{ github.workspace }}/out
+  # newifi mini / K2P: Bootloader 0x30000 + Config 0x10000 + Factory 0x10000 + Storage 0xB0000 + TRX头
+  # 16MB Flash => Kernel+RootFS 上限 0xF00000 = 15728640 字节
+  MAX_TRX_SIZE: 15728640
+
+jobs:
+  build:
+    name: Build ${{ matrix.model }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [NEWIFI-MINI, K2P]
+    steps:
+      - name: Skip unselected model
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.model != 'all' && github.event.inputs.model != matrix.model
+        run: echo "Skipping ${{ matrix.model }}"
+
+      - name: Checkout helper files
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential git curl wget ca-certificates unzip xz-utils gzip bzip2 \
+            libtool-bin cmake gperf gawk flex bison nano xxd fakeroot kmod cpio \
+            python3-docutils gettext automake autopoint texinfo help2man \
+            pkg-config zlib1g-dev libgmp3-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libltdl-dev libc-dev-bin libssl-dev rsync
+
+      - name: Clone Padavan source (keke1023/Padavan)
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model
+        run: |
+          set -euo pipefail
+          echo "keke1023/Padavan commit: $(git ls-remote https://github.com/keke1023/Padavan.git refs/heads/main)"
+          sudo mkdir -p /opt
+          sudo git clone --depth 1 https://github.com/keke1023/Padavan.git "$SRC_DIR"
+          sudo chown -R "$(id -u):$(id -g)" "$SRC_DIR"
+
+      - name: Download prebuilt mipsel toolchain
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model
+        run: |
+          set -euo pipefail
+          cd "$SRC_DIR/toolchain-mipsel"
+          if ! sh dl_toolchain.sh > /tmp/toolchain-dl.log 2>&1; then
+            tail -n 40 /tmp/toolchain-dl.log
+            exit 1
+          fi
+          test -x toolchain-3.4.x/bin/mipsel-linux-uclibc-gcc
+          toolchain-3.4.x/bin/mipsel-linux-uclibc-gcc --version | head -n 1
+
+      - name: Prepare config and patches for ${{ matrix.model }}
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          set -euo pipefail
+          cd "$SRC_DIR/trunk"
+          CFG="$GITHUB_WORKSPACE/files/${MODEL}.config"
+          test -s "$CFG"
+          cp -f "$CFG" "configs/templates/${MODEL}.config"
+          cp -f "$CFG" .config
+          grep -q '^CONFIG_FIRMWARE_PRODUCT_ID="'"${MODEL}"'"' .config
+          grep -q '^CONFIG_FIRMWARE_INCLUDE_ZEROTIER=y' .config
+          echo "Config $MODEL OK: $(grep -c '^CONFIG_FIRMWARE_.*=y' .config) switches enabled"
+
+          # 旧内核 3.4.x TAP MAC ioctl 补丁（ZeroTier 1.8.4 必须）
+          cp -f "$GITHUB_WORKSPACE/files/0009-oldkernel-tap-mac-ioctl.patch" user/zerotier/
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("user/zerotier/Makefile")
+          s = p.read_text()
+          anchor = "patch -d $(SRC_NAME) -p1 -i ../0008-fix-compilation-for-arm_cortex-a7-neon.patch; \\\n"
+          add = "\t\tpatch -d $(SRC_NAME) -p1 -i ../0009-oldkernel-tap-mac-ioctl.patch ; \\\n"
+          if "0009-oldkernel-tap-mac-ioctl" not in s:
+              assert anchor in s, "anchor not found in user/zerotier/Makefile"
+              p.write_text(s.replace(anchor, anchor + add))
+          print("zerotier Makefile patched OK")
+          PYEOF
+
+          # Ubuntu 22.04 gettext 0.21 兼容
+          if grep -q -- '--disable-lzmainfo' tools/mksquashfs_xz/Makefile && \
+             ! grep -q -- '--disable-nls' tools/mksquashfs_xz/Makefile; then
+            sed -i 's/--disable-lzmainfo/--disable-lzmainfo --disable-nls/' tools/mksquashfs_xz/Makefile
+          fi
+          grep -n -- '--disable-nls' tools/mksquashfs_xz/Makefile
+
+      - name: Build firmware (${{ matrix.model }})
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          set -euo pipefail
+          cd "$SRC_DIR/trunk"
+          sudo ./clear_tree
+          set -o pipefail
+          sudo ./build_firmware_modify "${MODEL}" 0 2>&1 | tee "$GITHUB_WORKSPACE/build-${MODEL}.log"
+
+      - name: Collect firmware and check 16MB flash limit
+        if: success() && (github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model)
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          shopt -s nullglob
+          files=("$SRC_DIR"/trunk/images/*.trx)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::没有生成 .trx 固件，请查看编译日志"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            cp -f "$f" "$OUT_DIR/$base"
+            size="$(stat -c%s "$OUT_DIR/$base")"
+            human="$(awk -v s="$size" 'BEGIN{printf "%.2f MiB", s/1048576}')"
+            limit_h="$(awk -v s="$MAX_TRX_SIZE" 'BEGIN{printf "%.2f MiB", s/1048576}')"
+            echo "固件: $base"
+            echo "大小: $size 字节 ($human) / 上限 $MAX_TRX_SIZE 字节 ($limit_h)"
+            if [ "$size" -gt "$MAX_TRX_SIZE" ]; then
+              echo "::error::固件超出 16MB 闪存上限（${size} > ${MAX_TRX_SIZE}），需关闭部分插件"
+              exit 1
+            fi
+          done
+          ( cd "$OUT_DIR" && sha256sum ./*.trx | tee SHA256SUMS.txt )
+          ls -lh "$OUT_DIR"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.model }}-${{ github.run_number }}
+          path: build-${{ matrix.model }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload firmware artifact
+        if: success() && (github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.model }}-zerotier-1.8.4
+          path: |
+            out/*.trx
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
