@@ -18,7 +18,7 @@ on:
       - 'files/**'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: padavan-newifi-k2p-zt
@@ -177,3 +177,23 @@ jobs:
             out/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish firmware to GitHub Release
+        if: success() && (github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == matrix.model)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          set -euo pipefail
+          TAG="padavan-zerotier-1.8.4"
+          for i in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then break; fi
+            gh release create "$TAG" --title "Padavan NEWIFI-MINI / K2P + ZeroTier 1.8.4" --notes "内置 ZeroTier 1.8.4 与静态路由 Web 管理页面" --target main || true
+            sleep 2
+          done
+          for f in "$OUT_DIR"/*.trx; do
+            for i in 1 2 3; do
+              if gh release upload "$TAG" "$f" --clobber; then break; fi
+              sleep 3
+            done
+          done
